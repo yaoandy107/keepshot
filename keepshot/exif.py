@@ -1,4 +1,4 @@
-"""JPG discovery, EXIF timestamp parsing, visual clustering, and thumbnail generation."""
+"""Photo discovery, EXIF timestamp parsing, visual clustering, and thumbnail generation."""
 
 from __future__ import annotations
 
@@ -6,12 +6,14 @@ import io
 import math
 import os
 import tempfile
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
 from PIL import Image, ImageOps
 
+DEFAULT_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff"})
 JPG_SUFFIXES = frozenset({".jpg", ".jpeg"})
 EXIF_SUB_IFD = 0x8769
 EXIF_DATE_TAGS = (
@@ -49,28 +51,55 @@ def default_thumb_name(name: str) -> str:
     return "__".join(Path(name).with_suffix("").parts) + ".jpg"
 
 
-def discover_jpgs(
+def normalize_suffixes(exts: Collection[str]) -> frozenset[str]:
+    """Normalize extension strings like 'jpg', '.PNG', 'jpg,png' into lowercase '.ext' suffixes."""
+    out: set[str] = set()
+    for raw in exts:
+        for part in raw.split(","):
+            cleaned = part.strip().lower().lstrip(".")
+            if not cleaned:
+                continue
+            if not cleaned.isalnum():
+                raise ValueError(f"Invalid format extension: {part.strip()!r}")
+            out.add(f".{cleaned}")
+    if not out:
+        raise ValueError("At least one format extension is required.")
+    return frozenset(out)
+
+
+def discover_photos(
     input_dir: Path,
     recursive: bool = False,
     exclude: tuple[Path, ...] = (),
+    suffixes: Collection[str] = DEFAULT_SUFFIXES,
 ) -> list[Path]:
-    """Find JPG/JPEG files in input_dir, sorted by relative path.
+    """Find photo files matching `suffixes` in input_dir, sorted by relative path.
 
     Paths under any `exclude` directory (e.g. our own output folder) are skipped
     so thumbnails and staged copies are never re-ingested as source photos.
     """
+    allowed = frozenset(s.lower() for s in suffixes)
     excluded = tuple(p.resolve() for p in exclude)
     pattern = "**/*" if recursive else "*"
-    jpgs: list[Path] = []
+    found: list[Path] = []
     for p in input_dir.glob(pattern):
-        if p.name.startswith("._") or p.suffix.lower() not in JPG_SUFFIXES:
+        if p.name.startswith("._") or p.suffix.lower() not in allowed:
             continue
         if not p.is_file():
             continue
         if excluded and any(p.parent.resolve().is_relative_to(ex) for ex in excluded):
             continue
-        jpgs.append(p)
-    return sorted(jpgs, key=lambda p: p.relative_to(input_dir).as_posix().lower())
+        found.append(p)
+    return sorted(found, key=lambda p: p.relative_to(input_dir).as_posix().lower())
+
+
+def discover_jpgs(
+    input_dir: Path,
+    recursive: bool = False,
+    exclude: tuple[Path, ...] = (),
+) -> list[Path]:
+    """Backwards-compatible alias for discovering JPG/JPEG files."""
+    return discover_photos(input_dir, recursive=recursive, exclude=exclude, suffixes=JPG_SUFFIXES)
 
 
 def _parse_exif_datetime(raw: object) -> datetime | None:
@@ -104,11 +133,12 @@ def scan_photos(
     input_dir: Path,
     recursive: bool = False,
     exclude: tuple[Path, ...] = (),
+    suffixes: Collection[str] = DEFAULT_SUFFIXES,
 ) -> list[PhotoInfo]:
-    """Discover JPGs and sort them chronologically."""
+    """Discover photos and sort them chronologically."""
     photos: list[PhotoInfo] = []
     used_thumbs: set[str] = set()
-    for p in discover_jpgs(input_dir, recursive=recursive, exclude=exclude):
+    for p in discover_photos(input_dir, recursive=recursive, exclude=exclude, suffixes=suffixes):
         name = p.relative_to(input_dir).as_posix()
         thumb = default_thumb_name(name)
         if thumb.lower() in used_thumbs:

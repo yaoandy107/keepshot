@@ -185,3 +185,39 @@ def test_export_symlinks(shoot, tmp_path):
 
     assert main(["export", str(picks), "--out", str(dest), "--symlink"]) == 0
     assert (dest / "A.JPG").resolve() == (shoot / "A.JPG").resolve()
+
+
+def test_ext_filters_formats_and_default_scans_common_images(tmp_path, fake_client):
+    from PIL import Image
+
+    src = tmp_path / "mixed"
+    make_jpg(src / "A.JPG", T0)
+    Image.new("RGBA", (32, 32), (10, 200, 10, 255)).save(src / "B.png", format="PNG")
+    Image.new("RGB", (32, 32), (200, 10, 10)).save(src / "C.webp", format="WEBP")
+    (src / "D.RAF").write_bytes(b"raw")
+
+    out_all = tmp_path / "out_all"
+    assert _run(src, out_all) == 0
+    assert sorted(
+        p["name"] for p in json.loads((out_all / "results.json").read_text())["photos"]
+    ) == [
+        "A.JPG",
+        "B.png",
+        "C.webp",
+    ]
+
+    out_png = tmp_path / "out_png"
+    assert _run(src, out_png, "--ext", "png") == 0
+    assert [p["name"] for p in json.loads((out_png / "results.json").read_text())["photos"]] == [
+        "B.png"
+    ]
+
+    out_pair = tmp_path / "out_pair"
+    assert _run(src, out_pair, "--ext", "jpg,webp") == 0
+    assert sorted(
+        p["name"] for p in json.loads((out_pair / "results.json").read_text())["photos"]
+    ) == ["A.JPG", "C.webp"]
+
+    with pytest.raises(SystemExit) as exc:
+        main([str(src), "--ext", ",,,"])
+    assert exc.value.code == 2

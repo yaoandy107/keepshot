@@ -39,7 +39,8 @@ def create_client(api_key: str | None = None) -> genai.Client:
     key = api_key or os.environ.get("GEMINI_API_KEY")
     if not key:
         raise RuntimeError(
-            "GEMINI_API_KEY is not set. Export GEMINI_API_KEY or pass --api-key / --api-key-file."
+            "GEMINI_API_KEY is not set. Run 'keepshot auth', export GEMINI_API_KEY, "
+            "or pass --api-key / --api-key-file."
         )
     return genai.Client(
         api_key=key,

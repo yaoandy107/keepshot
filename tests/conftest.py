@@ -94,6 +94,14 @@ class FakeClient:
         self.decisions = decisions or FakeDecisions()
 
 
+@pytest.fixture(autouse=True)
+def isolated_config_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Keep tests isolated from the user's real ~/.config/keepshot/config.json."""
+    cfg = tmp_path / ".config"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(cfg))
+    return cfg
+
+
 @pytest.fixture
 def fake_client(monkeypatch: pytest.MonkeyPatch) -> FakeClient:
     client = FakeClient()

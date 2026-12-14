@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import math
 import os
@@ -24,15 +25,18 @@ from rich.progress import (
 )
 from rich.table import Table
 
+from .config import clear_api_key, load_api_key, save_api_key
 from .exif import (
     DEFAULT_SESSION_GAP_SECONDS,
     DEFAULT_SIM_THRESHOLD,
+    DEFAULT_SUFFIXES,
     PhotoInfo,
     VisualFeature,
     atomic_write_bytes,
     cluster_photos,
     extract_visual_feature,
     make_thumbnail,
+    normalize_suffixes,
     scan_photos,
 )
 from .judge import (
@@ -177,11 +181,34 @@ def _write_json(path: Path, payload: dict[str, Any]) -> None:
     atomic_write_bytes(path, json.dumps(payload, indent=2).encode("utf-8"))
 
 
+def _prompt_and_save_api_key() -> str | None:
+    console.print(
+        "No Gemini API key found. Get one at [link]https://aistudio.google.com/apikey[/link]"
+    )
+    try:
+        entered = getpass.getpass("Gemini API key (input hidden): ").strip()
+    except EOFError:
+        return None
+    if not entered:
+        return None
+    saved = save_api_key(entered)
+    console.print(
+        f"[green]Saved API key to {saved}[/green] [dim](run 'keepshot auth --clear' to remove)[/dim]"
+    )
+    return entered
+
+
 def _read_api_key(args: argparse.Namespace) -> str | None:
     if args.api_key:
         return args.api_key
     if args.api_key_file:
         return Path(args.api_key_file).expanduser().read_text(encoding="utf-8").strip() or None
+    if env_key := os.environ.get("GEMINI_API_KEY", "").strip():
+        return env_key
+    if saved := load_api_key():
+        return saved
+    if sys.stdin.isatty():
+        return _prompt_and_save_api_key()
     return None
 
 
@@ -241,13 +268,15 @@ def _cmd_run(args: argparse.Namespace) -> int:
         console.print(f"[red]Error:[/red] {exc}")
         return 1
 
+    suffixes = frozenset().union(*args.ext) if args.ext else DEFAULT_SUFFIXES
     photos = scan_photos(
         input_dir,
         recursive=args.recursive,
         exclude=(thumbs_dir, out_dir / "to_upload", upload_dir),
+        suffixes=suffixes,
     )
     if not photos:
-        console.print(f"[yellow]No JPG files found in {input_dir}[/yellow]")
+        console.print(f"[yellow]No matching photos found in {input_dir}[/yellow]")
         return 0
 
     valid_photos: list[PhotoInfo] = []
@@ -264,7 +293,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
     photos = valid_photos
     if not photos:
-        console.print(f"[red]Error:[/red] No readable JPG files found in {input_dir}")
+        console.print(f"[red]Error:[/red] No readable photos found in {input_dir}")
         return 1
 
     clusters = cluster_photos(
@@ -275,7 +304,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     )
     multi_clusters = [c for c in clusters if len(c) > 1]
     console.print(
-        f"Found [bold]{len(photos)}[/bold] JPGs in [cyan]{input_dir}[/cyan] "
+        f"Found [bold]{len(photos)}[/bold] photos in [cyan]{input_dir}[/cyan] "
         f"([bold]{len(multi_clusters)}[/bold] visual groups + "
         f"[bold]{len(clusters) - len(multi_clusters)}[/bold] singletons)"
     )
@@ -339,6 +368,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if todo_clusters:
         try:
             client = create_client(api_key=_read_api_key(args))
+        except KeyboardInterrupt:
+            console.print("\n[yellow]Cancelled.[/yellow]")
+            return 130
         except (OSError, RuntimeError) as exc:
             console.print(f"[red]Error:[/red] {exc}")
             return 1
@@ -526,6 +558,51 @@ def _cmd_export(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_auth(args: argparse.Namespace) -> int:
+    if args.clear:
+        if clear_api_key():
+            console.print("[green]Removed saved Gemini API key.[/green]")
+        else:
+            console.print("[dim]No saved Gemini API key found.[/dim]")
+        return 0
+
+    if args.api_key:
+        key = args.api_key.strip()
+    elif args.api_key_file:
+        try:
+            key = Path(args.api_key_file).expanduser().read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            console.print(f"[red]Error:[/red] {exc}")
+            return 1
+    elif sys.stdin.isatty():
+        console.print("Get a Gemini API key at [link]https://aistudio.google.com/apikey[/link]")
+        try:
+            key = getpass.getpass("Gemini API key (input hidden): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            console.print("\n[yellow]Cancelled.[/yellow]")
+            return 130
+    else:
+        console.print(
+            "[red]Error:[/red] Pass --api-key / --api-key-file, or run in an interactive terminal."
+        )
+        return 1
+
+    if not key:
+        console.print("[red]Error:[/red] API key cannot be empty.")
+        return 1
+
+    saved = save_api_key(key)
+    console.print(f"[green]Saved API key to {saved}[/green]")
+    return 0
+
+
+def _ext_arg(value: str) -> frozenset[str]:
+    try:
+        return normalize_suffixes([value])
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 def _positive_int(value: str) -> int:
     n = int(value)
     if n < 1:
@@ -561,9 +638,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_exp = sub.add_parser("export", help="Copy or symlink Keep picks from an exported picks.json.")
     p_exp.add_argument("picks_json", help="Path to picks.json exported from review.html.")
-    p_exp.add_argument("--out", required=True, help="Destination folder for selected JPGs.")
+    p_exp.add_argument("--out", required=True, help="Destination folder for selected photos.")
     p_exp.add_argument("--source-dir", help="Override source_dir recorded in picks.json.")
     p_exp.add_argument("--symlink", action="store_true", help="Symlink instead of copying files.")
+
+    p_auth = sub.add_parser("auth", help="Save or clear your Gemini API key.")
+    p_auth.add_argument("--clear", action="store_true", help="Remove the saved API key.")
+    p_auth.add_argument("--api-key", help="Gemini API key to save.")
+    p_auth.add_argument("--api-key-file", help="Path to file containing Gemini API key to save.")
 
     return parser
 
@@ -597,7 +679,15 @@ def _add_run_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--workers", type=_positive_int, default=8, help="Concurrent API requests (default: 8)."
     )
-    p.add_argument("--recursive", action="store_true", help="Scan subdirectories for JPGs.")
+    p.add_argument("--recursive", action="store_true", help="Scan subdirectories for photos.")
+    p.add_argument(
+        "--ext",
+        action="append",
+        type=_ext_arg,
+        metavar="EXT",
+        help="Only scan specific formats, e.g. --ext jpg or --ext png,webp "
+        "(default: jpg, jpeg, png, webp, tif, tiff).",
+    )
     p.add_argument(
         "--dest",
         help=f"Stage Keep JPGs into <dest>/<folder_name>/ instead of <out>/to_upload/ "
@@ -631,7 +721,7 @@ def _add_run_args(p: argparse.ArgumentParser) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args_list = list(sys.argv[1:] if argv is None else argv)
-    if args_list and args_list[0] not in ("run", "export", "-h", "--help"):
+    if args_list and args_list[0] not in ("run", "export", "auth", "-h", "--help"):
         args_list = ["run", *args_list]
 
     parser = build_parser()
@@ -640,5 +730,7 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_run(args)
     if args.command == "export":
         return _cmd_export(args)
+    if args.command == "auth":
+        return _cmd_auth(args)
     parser.print_help()
     return 0

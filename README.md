@@ -12,17 +12,13 @@ Requires Python 3.13+ and [uv](https://docs.astral.sh/uv/).
 # Install
 uv tool install git+https://github.com/yaoandy107/keepshot
 
-# Set your Gemini API key (https://aistudio.google.com/apikey)
-export GEMINI_API_KEY="your-api-key"
-
-# Preview groups and estimated cost without calling the API
-keepshot "/Volumes/NO NAME/DCIM/121_FUJI" --dry-run
-
 # Cull, review in your browser, click Finish
 keepshot "/Volumes/NO NAME/DCIM/121_FUJI"
 ```
 
-One command does it all: keepshot evaluates the photos, opens the review gallery, and waits. Adjust any picks, click **Finish**, and it copies the Keep JPGs to `keepshot_output/<folder>/to_upload/` and opens that folder. Press `Ctrl-C` to cancel without staging anything.
+On first run, if `GEMINI_API_KEY` is not set, keepshot prompts for your key (from [Google AI Studio](https://aistudio.google.com/apikey), hidden input) and saves it to `~/.config/keepshot/config.json` with `0600` permissions. `GEMINI_API_KEY` always takes priority when set. Use `keepshot auth` or `keepshot auth --clear` to update or remove the saved key.
+
+One command does it all: keepshot evaluates the photos, opens the review gallery, and waits. Adjust any picks, click **Finish**, and it copies the Keep photos to `keepshot_output/<folder>/to_upload/` and opens that folder. Press `Ctrl-C` to cancel without staging anything.
 
 ### Auto-upload via a watched folder
 
@@ -68,7 +64,8 @@ Run `keepshot run --help` for the full list.
 - `--no-review` skip the browser and stage the AI picks right away
 - `--no-stage` save picks without copying any JPGs
 - `--dry-run` cluster photos and estimate cost without API calls
-- `--recursive` scan subdirectories for JPGs
+- `--ext <exts>` only scan specific formats, e.g. `--ext jpg` or `--ext png,webp` (default: jpg, jpeg, png, webp, tif, tiff)
+- `--recursive` scan subdirectories for photos
 - `--symlink` symlink instead of copying Keep JPGs
 - `--force` ignore cached `results.json` and re-evaluate
 
