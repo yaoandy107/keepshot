@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import shutil
 import sys
 import webbrowser
@@ -42,7 +43,8 @@ from .judge import (
     estimate_cost_usd,
     judge_cluster,
 )
-from .review import write_review_html
+from .review import render_review_html, write_review_html
+from .server import ReviewServer, reveal_folder
 
 console = Console()
 
@@ -53,6 +55,9 @@ EST_TEXT_TOKENS_PER_CLUSTER = 350
 REQUIRED_RECORD_KEYS = frozenset(
     {"name", "thumb_rel", "captured_at", "decision", "keep_prob", "choice"}
 )
+
+
+UPLOAD_DIR_ENV = "KEEPSHOT_UPLOAD_DIR"
 
 
 class CacheError(Exception):
@@ -102,6 +107,52 @@ def _stage_files(
             shutil.copy2(src, dst)
         count += 1
     return count, skipped
+
+
+def _resolve_dest(args: argparse.Namespace, input_dir: Path, out_dir: Path) -> tuple[Path, bool]:
+    """Return (final folder for Keep JPGs, managed). Managed folders are ours to rebuild.
+
+    `--dest` / KEEPSHOT_UPLOAD_DIR stage into `<dest>/<folder_name>/`, which may already hold
+    earlier uploads, so it is never wiped.
+    """
+    root = args.dest or os.environ.get(UPLOAD_DIR_ENV, "").strip()
+    if not root:
+        return out_dir / "to_upload", True
+    root_dir = Path(root).expanduser().resolve()
+    dest_dir = root_dir / input_dir.name
+    if root_dir == input_dir or input_dir.is_relative_to(dest_dir):
+        raise ValueError(f"Destination {dest_dir} cannot be or contain the source folder.")
+    return dest_dir, False
+
+
+def _stage_keeps(
+    records: list[dict[str, Any]],
+    source_dir: Path,
+    dest_dir: Path,
+    managed: bool,
+    symlink: bool,
+) -> int:
+    """Stage Keep JPGs into dest_dir and return how many were staged.
+
+    A managed folder is rebuilt; an external one only loses earlier copies of photos that are
+    now Reject, so unrelated files there are never touched.
+    """
+    if not managed:
+        for rec in records:
+            dst = _safe_child(dest_dir, rec["name"]) if rec["decision"] != "keep" else None
+            src = _safe_child(source_dir, rec["name"])
+            if dst is None or not (dst.is_symlink() or dst.is_file()):
+                continue
+            if src is not None and src.exists() and dst.resolve() == src.resolve():
+                continue  # never delete an original
+            dst.unlink()
+    keep_names = [rec["name"] for rec in records if rec["decision"] == "keep"]
+    staged, missing = _stage_files(keep_names, source_dir, dest_dir, symlink=symlink, clear=managed)
+    if missing:
+        console.print(
+            f"[yellow]Skipped {len(missing)} Keep files not found in {source_dir}[/yellow]"
+        )
+    return staged
 
 
 def _load_cache(results_path: Path) -> tuple[dict[str, list[dict[str, Any]]], int, str | None]:
@@ -183,10 +234,18 @@ def _cmd_run(args: argparse.Namespace) -> int:
         else Path.cwd() / "keepshot_output" / input_dir.name
     )
     thumbs_dir = out_dir / "thumbs"
-    upload_dir = out_dir / "to_upload"
     results_path = out_dir / "results.json"
+    try:
+        upload_dir, managed_upload = _resolve_dest(args, input_dir, out_dir)
+    except ValueError as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        return 1
 
-    photos = scan_photos(input_dir, recursive=args.recursive, exclude=(thumbs_dir, upload_dir))
+    photos = scan_photos(
+        input_dir,
+        recursive=args.recursive,
+        exclude=(thumbs_dir, out_dir / "to_upload", upload_dir),
+    )
     if not photos:
         console.print(f"[yellow]No JPG files found in {input_dir}[/yellow]")
         return 0
@@ -339,18 +398,25 @@ def _cmd_run(args: argparse.Namespace) -> int:
         )
         return 130
 
+    def stage() -> int:
+        return _stage_keeps(ordered, input_dir, upload_dir, managed_upload, args.symlink)
+
+    if args.no_review:
+        staged = 0 if args.no_stage else stage()
+    else:
+        try:
+            staged = _live_review(
+                args, out_dir, thumbs_dir, results_path, payload, upload_dir, stage
+            )
+        except KeyboardInterrupt:
+            console.print(
+                "[yellow]Review cancelled. Nothing was staged; AI picks are saved in "
+                f"{results_path}. Re-run to review again.[/yellow]"
+            )
+            return 130
+
     keep_names = [rec["name"] for rec in ordered if rec["decision"] == "keep"]
     reject_names = [rec["name"] for rec in ordered if rec["decision"] != "keep"]
-
-    staged = 0
-    if not args.no_stage:
-        staged, missing = _stage_files(
-            keep_names, input_dir, upload_dir, symlink=args.symlink, clear=True
-        )
-        if missing:
-            console.print(
-                f"[yellow]Skipped {len(missing)} Keep files not found in {input_dir}[/yellow]"
-            )
 
     table = Table(title=f"Cull Summary — {input_dir.name}")
     table.add_column("Bucket", style="bold")
@@ -370,7 +436,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         mode = "symlinked" if args.symlink else "copied"
         console.print(f"Ready to upload ({staged} {mode}): [green]{upload_dir}[/green]")
 
-    if args.open:
+    if args.open and args.no_review:
         webbrowser.open(html_path.as_uri())
 
     if failures:
@@ -379,6 +445,51 @@ def _cmd_run(args: argparse.Namespace) -> int:
         )
         return 1
     return 0
+
+
+def _live_review(
+    args: argparse.Namespace,
+    out_dir: Path,
+    thumbs_dir: Path,
+    results_path: Path,
+    payload: dict[str, Any],
+    upload_dir: Path,
+    stage: Callable[[], int],
+) -> int:
+    """Serve the gallery on 127.0.0.1, wait for Finish, then persist picks and stage Keeps."""
+    photos: list[dict[str, Any]] = payload["photos"]
+    staged = 0
+
+    def on_finish(keep: list[str]) -> dict[str, Any]:
+        nonlocal staged
+        keep_set = set(keep)
+        for rec in photos:
+            rec["decision"] = "keep" if rec["name"] in keep_set else "reject"
+        _write_json(results_path, payload)
+        write_review_html(out_dir, payload)
+        if args.no_stage:
+            return {"saved": len(keep_set), "dest": None}
+        staged = stage()
+        reveal_folder(upload_dir)
+        return {"saved": staged, "dest": str(upload_dir)}
+
+    server = ReviewServer(
+        lambda live: render_review_html(payload, live),
+        thumbs_dir,
+        [rec["name"] for rec in photos],
+        on_finish,
+    )
+    try:
+        server.start()
+        console.print(
+            f"Review in your browser: [cyan]{server.url}[/cyan]\n"
+            "[dim]Click Finish when done, or press Ctrl-C to cancel.[/dim]"
+        )
+        webbrowser.open(server.url)
+        server.wait()
+    finally:
+        server.close()
+    return staged
 
 
 def _cmd_export(args: argparse.Namespace) -> int:
@@ -488,13 +599,17 @@ def _add_run_args(p: argparse.ArgumentParser) -> None:
     )
     p.add_argument("--recursive", action="store_true", help="Scan subdirectories for JPGs.")
     p.add_argument(
-        "--no-stage", action="store_true", help="Do not copy/symlink Keep files into to_upload/."
+        "--dest",
+        help=f"Stage Keep JPGs into <dest>/<folder_name>/ instead of <out>/to_upload/ "
+        f"(default: ${UPLOAD_DIR_ENV}).",
     )
     p.add_argument(
-        "--symlink",
+        "--no-review",
         action="store_true",
-        help="Symlink instead of copying Keep files into to_upload/.",
+        help="Skip the browser review and stage the AI picks right away.",
     )
+    p.add_argument("--no-stage", action="store_true", help="Do not copy/symlink Keep files.")
+    p.add_argument("--symlink", action="store_true", help="Symlink instead of copying Keep files.")
     p.add_argument(
         "--force",
         action="store_true",
@@ -506,7 +621,9 @@ def _add_run_args(p: argparse.ArgumentParser) -> None:
         help="Cluster photos and estimate cost without calling the API.",
     )
     p.add_argument(
-        "--open", action="store_true", help="Open review.html in your browser when done."
+        "--open",
+        action="store_true",
+        help="With --no-review, open the static review.html when done.",
     )
     p.add_argument("--api-key", help="Gemini API key (defaults to GEMINI_API_KEY env var).")
     p.add_argument("--api-key-file", help="Path to file containing Gemini API key.")

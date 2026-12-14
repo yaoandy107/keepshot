@@ -20,7 +20,7 @@ def shoot(tmp_path):
 
 
 def _run(src, out, *extra):
-    return main([str(src), "--out", str(out), "--workers", "1", *extra])
+    return main([str(src), "--out", str(out), "--workers", "1", "--no-review", *extra])
 
 
 def test_run_then_rerun_uses_cache(shoot, tmp_path, fake_client, monkeypatch):

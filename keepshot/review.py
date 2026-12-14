@@ -48,8 +48,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   h1 { font-size: 20px; letter-spacing: -.025em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
   .brand { color: var(--accent); width: 26px; height: 26px; margin-right: 4px }
   .spacer { flex: 1 }
-  #exportBtn { background: var(--ink); color: #161616; padding: 0 14px; font-size: 13px; font-weight: 600; flex: none }
-  #exportBtn:hover { background: #ddd }
+  #exportBtn, #finishBtn { background: var(--ink); color: #161616; padding: 0 14px; font-size: 13px; font-weight: 600; flex: none }
+  #exportBtn:hover:enabled, #finishBtn:hover:enabled { background: #ddd; color: #161616 }
+  #done { color: #88deb0; font-size: 14px; font-weight: 550; padding: 4px 0 10px; overflow-wrap: anywhere }
   nav { gap: 20px }
   nav button { position: relative; min-height: 48px; padding: 0; border-radius: 0 }
   nav button:hover:enabled { background: transparent }
@@ -147,11 +148,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     .compact .file { max-width: 100% }
   }
   @media (max-width: 400px) {
-    nav svg, #exportBtn svg { display: none }
+    nav svg, #exportBtn svg, #finishBtn svg { display: none }
     nav { font-size: 12px }
     nav span { font-size: 11px }
     h1 { font-size: 17px }
-    #exportBtn { padding: 0 8px }
+    #exportBtn, #finishBtn { padding: 0 8px }
   }
   @media (max-height: 500px) {
     #strip button { width: 60px; height: 40px }
@@ -182,7 +183,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <span class="muted" id="summary"></span>
     <div class="spacer"></div>
     <button id="exportBtn"><svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>Export picks.json</button>
+    <button id="finishBtn" hidden></button>
   </div>
+  <div id="done" role="status" hidden></div>
   <div id="storage" role="status"></div>
   <div class="row toolbar">
     <nav aria-label="Filter photos">
@@ -235,6 +238,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 </dialog>
 <script>
 const DATA = __DATA_JSON__;
+// Set only when served by `keepshot` live review; null in the static review.html file.
+const LIVE = __LIVE_JSON__;
 const STORAGE_KEY = "keepshot:" + DATA.run_id;
 const DECISIONS = ["keep", "reject"];
 
@@ -282,6 +287,8 @@ let anchor = null;
 let currentFilter = "all";
 let visiblePhotos = [];
 let current = null;
+let finishing = false;
+let finished = false;
 
 $("summary").textContent = `·  ${DATA.photos.length} photos`;
 $("run").textContent = `${DATA.model} · Estimated cost $${Number(DATA.estimated_cost_usd || 0).toFixed(4)}`;
@@ -305,7 +312,8 @@ function renderSummary() {
   }
   const edits = DATA.photos.filter(p => p.decision !== p.original).length;
   $("edits").textContent = edits ? edits + (edits === 1 ? " edit" : " edits") : "";
-  $("undo").disabled = $("lbUndo").disabled = !changes.length;
+  $("undo").disabled = $("lbUndo").disabled = !changes.length || finished;
+  if (LIVE && !finishing && !finished) $("finishBtn").textContent = `Finish (${counts.keep})`;
   $("empty").hidden = visiblePhotos.length > 0;
   $("reset").hidden = currentFilter === "all";
 }
@@ -316,7 +324,7 @@ function icon(id) {
 function actions(p, expanded = false) {
   return DECISIONS.map(d => {
     const label = d[0].toUpperCase() + d.slice(1);
-    return `<button data-act="${d}" aria-pressed="${p.decision === d}" title="${label}" aria-label="${label}">
+    return `<button data-act="${d}"${finished ? " disabled" : ""} aria-pressed="${p.decision === d}" title="${label}" aria-label="${label}">
       ${icon(d)}${expanded ? `${label} <kbd>${label[0]}</kbd>` : ""}
     </button>`;
   }).join("");
@@ -396,7 +404,7 @@ function mark(container, decision) {
 }
 
 function setDecision(p, decision) {
-  if (p.decision === decision) return;
+  if (finished || p.decision === decision) return;
   changes.push({p, previous: p.decision});
   p.decision = decision;
   saveEdits();
@@ -428,7 +436,7 @@ function focusCard(p) {
 }
 
 function undo() {
-  if (!changes.length) return;
+  if (finished || !changes.length) return;
   const {p, previous} = changes.pop();
   p.decision = previous;
   saveEdits();
@@ -524,18 +532,59 @@ $("sortSelect").onchange = () => { render(); window.scrollTo(0, 0); };
 $("density").onclick = () => {
   $("density").setAttribute("aria-pressed", grid.classList.toggle("compact"));
 };
-$("exportBtn").onclick = () => {
-  const payload = {
-    source_dir: DATA.source_dir,
+function picks() {
+  return {
     keep: DATA.photos.filter(p => p.decision === "keep").map(p => p.name),
     reject: DATA.photos.filter(p => p.decision === "reject").map(p => p.name),
   };
+}
+$("exportBtn").onclick = () => {
+  const payload = {source_dir: DATA.source_dir, ...picks()};
   const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
   a.download = "picks.json";
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+};
+
+if (LIVE) {
+  $("finishBtn").hidden = false;
+  $("exportBtn").hidden = true;
+}
+$("finishBtn").onclick = async () => {
+  if (finishing || finished) return;
+  const btn = $("finishBtn");
+  finishing = btn.disabled = true;
+  btn.textContent = "Saving…";
+  try {
+    const res = await fetch("/api/finish", {
+      method: "POST",
+      headers: {"Content-Type": "application/json", "X-Keepshot-Token": LIVE.token},
+      body: JSON.stringify(picks()),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `server replied ${res.status}`);
+    finished = true;
+    if (lightbox.open) lightbox.close();
+    const n = Number(data.saved) || 0;
+    const photos = n === 1 ? "photo" : "photos";
+    $("done").textContent = data.dest
+      ? `Saved ${n} ${photos} to ${data.dest}. You can close this tab.`
+      : `Saved ${n} Keep ${photos}. You can close this tab.`;
+    $("done").hidden = false;
+    $("storage").textContent = "";
+    btn.textContent = "Finished";
+    render();
+    document.querySelectorAll("[data-act]").forEach(b => { b.disabled = true; });
+  } catch (err) {
+    btn.disabled = false;
+    $("storage").textContent = `Could not finish: ${err.message}. Try again, or export picks.json as a backup.`;
+    $("exportBtn").hidden = false;
+  } finally {
+    finishing = false;
+    renderSummary();
+  }
 };
 
 $("lbPrev").onclick = () => move(-1);
@@ -587,10 +636,15 @@ def _script_safe_json(data: Any) -> str:
     return json.dumps(data).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
 
 
-def render_review_html(payload: dict[str, Any]) -> str:
+def render_review_html(payload: dict[str, Any], live: dict[str, Any] | None = None) -> str:
+    """Render the gallery. `live` (e.g. the session token) is only passed by the local server."""
     title = html.escape(Path(payload["source_dir"]).name or "Photos")
     before, after = HTML_TEMPLATE.split("__DATA_JSON__")
-    return before.replace("__TITLE__", title) + _script_safe_json(payload) + after
+    return (
+        before.replace("__TITLE__", title)
+        + _script_safe_json(payload)
+        + after.replace("__LIVE_JSON__", _script_safe_json(live))
+    )
 
 
 def write_review_html(out_dir: Path, payload: dict[str, Any]) -> Path:
