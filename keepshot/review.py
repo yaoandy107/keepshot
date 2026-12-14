@@ -1,4 +1,4 @@
-"""Generate a self-contained HTML review gallery for culled photos."""
+"""Generate a self-contained HTML review gallery for culled photos and videos."""
 
 from __future__ import annotations
 
@@ -83,6 +83,17 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   [data-state=reject] .thumb img { opacity: .58 }
   [data-state=reject] .thumb:is(:hover,:focus-visible) img { opacity: 1 }
   #strip .badge { top: auto; bottom: 2px; left: 2px; padding: 2px }
+  .vbadge { position: absolute; z-index: 1; right: 8px; bottom: 8px; display: flex; align-items: center; gap: 3px;
+            background: #101010d9; color: var(--ink); font-size: 12px; font-weight: 600; padding: 2px 6px 2px 4px; border-radius: 4px }
+  .vbadge svg { width: 13px; height: 13px; fill: currentColor; stroke: none }
+  #strip .vbadge { right: 2px; bottom: 2px; padding: 1px 3px }
+  #strip .vbadge span { display: none }
+  .noposter { display: grid; place-items: center; width: 100%; height: 100%; color: var(--muted); font-size: 12px }
+  .media { position: relative; height: 100%; min-height: 0; display: grid; place-items: center }
+  .media > img, .media > video { grid-area: 1/1; width: 100%; height: 100%; object-fit: contain; min-height: 0; background: #080808 }
+  .media > [hidden] { display: none }
+  #lbNote { grid-area: 1/1; align-self: end; margin-bottom: 16px; background: #101010e6; padding: 6px 12px;
+            border-radius: 5px; font-size: 13px; color: var(--muted); text-align: center }
   #edits { color: var(--accent); white-space: nowrap; font-size: 13px }
   #undo { flex: none }
   #summary, #position, #lbClose { white-space: nowrap }
@@ -172,6 +183,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <path id="group" d="M6 4h15v13H6zM3 8v12h14"/>
     <path id="back" d="M5 5v14M19 5l-8 7 8 7"/>
     <path id="forward" d="M19 5v14M5 5l8 7-8 7"/>
+    <path id="play" d="M7 4.5v15l12-7.5z"/>
   </defs>
 </svg>
 <header>
@@ -193,6 +205,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <button data-filter="keep">Keep <span></span></button>
       <button data-filter="reject">Reject <span></span></button>
       <button data-filter="groups"><svg viewBox="0 0 24 24"><use href="#group"/></svg>Groups <span></span></button>
+      <button data-filter="videos" hidden><svg viewBox="0 0 24 24"><use href="#play"/></svg>Videos <span></span></button>
     </nav>
     <div class="row tools">
       <span id="edits" role="status"></span>
@@ -220,7 +233,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   </div>
   <div class="stage">
     <button id="lbPrev" aria-label="Previous photo" title="Previous photo (←)"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button>
-    <img id="lbImg" alt="">
+    <div class="media">
+      <img id="lbImg" alt="">
+      <video id="lbVideo" controls playsinline muted preload="metadata" hidden></video>
+      <div id="lbNote" hidden></div>
+    </div>
     <button id="lbNext" aria-label="Next photo" title="Next photo (→)"><svg viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg></button>
   </div>
   <div class="film" hidden>
@@ -253,6 +270,27 @@ function esc(value) {
 function thumbUrl(rel) {
   return rel.split("/").map(encodeURIComponent).join("/");
 }
+const isVideo = p => p.kind === "video";
+// Opaque /media/<id> URL for a video, only available in live review.
+function mediaUrl(p) {
+  const id = LIVE && LIVE.media ? LIVE.media[p.name] : null;
+  return id ? "/media/" + encodeURIComponent(id) : null;
+}
+function fmtDuration(s) {
+  if (s == null || !isFinite(s)) return "";
+  const t = Math.round(s), h = Math.floor(t / 3600), m = Math.floor(t % 3600 / 60), sec = t % 60;
+  const ss = String(sec).padStart(2, "0");
+  return h ? `${h}:${String(m).padStart(2, "0")}:${ss}` : `${m}:${ss}`;
+}
+function poster(p, lazy = true) {
+  const img = p.thumb_rel
+    ? `<img src="${esc(thumbUrl(p.thumb_rel))}"${lazy ? ' loading="lazy"' : ""} alt="${esc(p.name)}">`
+    : `<span class="noposter">${esc(p.name)}</span>`;
+  const dur = fmtDuration(p.duration_s);
+  return img + (isVideo(p)
+    ? `<span class="vbadge" aria-hidden="true">${icon("play")}${dur ? `<span>${esc(dur)}</span>` : ""}</span>`
+    : "");
+}
 
 // Normalize any non-reject decision to keep, then restore local edits.
 let saved = {};
@@ -280,6 +318,8 @@ for (const p of [...DATA.photos].sort(chronological)) {
 }
 const inGroup = p => groups.get(p._gid).length > 1;
 const groupCount = [...groups.values()].filter(frames => frames.length > 1).length;
+const videoCount = DATA.photos.filter(isVideo).length;
+document.querySelector('[data-filter="videos"]').hidden = !videoCount;
 const cards = new Map();
 const changes = [];
 let groupStarts = [];
@@ -290,7 +330,7 @@ let current = null;
 let finishing = false;
 let finished = false;
 
-$("summary").textContent = `·  ${DATA.photos.length} photos`;
+$("summary").textContent = `·  ${DATA.photos.length - videoCount} photos` + (videoCount ? ` · ${videoCount} videos` : "");
 $("run").textContent = `${DATA.model} · Estimated cost $${Number(DATA.estimated_cost_usd || 0).toFixed(4)}`;
 
 function saveEdits() {
@@ -304,7 +344,7 @@ function saveEdits() {
 }
 
 function renderSummary() {
-  const counts = {all: DATA.photos.length, keep: 0, reject: 0, groups: groupCount};
+  const counts = {all: DATA.photos.length, keep: 0, reject: 0, groups: groupCount, videos: videoCount};
   for (const p of DATA.photos) counts[p.decision]++;
   for (const btn of filters) {
     btn.setAttribute("aria-pressed", btn.dataset.filter === currentFilter);
@@ -341,7 +381,7 @@ function badge(p, compact = false) {
 
 function render() {
   visiblePhotos = DATA.photos.filter(p => currentFilter === "all" ||
-    (currentFilter === "groups" ? inGroup(p) : p.decision === currentFilter));
+    (currentFilter === "groups" ? inGroup(p) : currentFilter === "videos" ? isVideo(p) : p.decision === currentFilter));
   visiblePhotos.sort($("sortSelect").value === "confidence"
     ? (a, b) => (b.keep_prob ?? 0) - (a.keep_prob ?? 0) : chronological);
   // Preserve the sort order of the first matching frame in each group.
@@ -364,14 +404,14 @@ function render() {
     card.dataset.state = p.decision;
     if (currentFilter === "groups" && groups.get(p._gid)[0] === p) {
       const heading = document.createElement("h2");
-      heading.innerHTML = `Group ${Number(p._gid) + 1} <span>${groups.get(p._gid).length} frames</span>`;
+      heading.innerHTML = `Group ${Number(p._gid) + 1} <span>${groups.get(p._gid).length} ${isVideo(p) ? "takes" : "frames"}</span>`;
       grid.append(heading);
     }
     const pct = Math.round((p.keep_prob ?? 0) * 100);
     card.innerHTML = `
       <button class="thumb" aria-label="Open ${esc(p.name)}">
         ${badge(p)}
-        <img src="${esc(thumbUrl(p.thumb_rel))}" loading="lazy" alt="${esc(p.name)}">
+        ${poster(p)}
       </button>
       <div class="row caption">
         <span class="file" title="${esc(p.name)}">${esc(p.name)}</span>
@@ -381,7 +421,7 @@ function render() {
         ${inGroup(p) ? `<span class="row">
           ${icon("group")} ${esc(groupLabel(p))}</span>` :
           `<span>${esc(p.captured_at.replace("T", " "))}</span>`}
-        <span title="Original suggestion">AI · ${esc(p.note) || `Keep ${pct}%`}</span>
+        <span title="Original suggestion">${p.evaluation_status && p.evaluation_status !== "evaluated" ? "" : "AI · "}${esc(p.note) || `Keep ${pct}%`}</span>
       </div>
     `;
     card.querySelector(".thumb").onclick = () => {
@@ -470,17 +510,65 @@ function groupTarget(offset) {
   }
 }
 
+// Show `p` in the lightbox stage. A video keeps playing untouched when re-rendered for the
+// same clip (e.g. after K/R); switching between takes of one group carries over currentTime.
+let shownMedia = null;
+function showMedia(p) {
+  if (shownMedia === p) return;
+  const prev = shownMedia;
+  shownMedia = p;
+  const video = $("lbVideo"), img = $("lbImg"), note = $("lbNote");
+  const url = isVideo(p) ? mediaUrl(p) : null;
+  let carry = null;
+  if (!video.hidden && video.getAttribute("src")) {
+    if (url && prev && prev._gid === p._gid && isVideo(prev)) carry = video.currentTime;
+    video.pause();
+  }
+  if (url) {
+    img.hidden = true;
+    img.removeAttribute("src");
+    video.hidden = false;
+    video.poster = p.thumb_rel ? thumbUrl(p.thumb_rel) : "";
+    video.src = url;
+    if (carry) {
+      video.addEventListener("loadedmetadata", () => {
+        const d = video.duration;
+        video.currentTime = isFinite(d) ? Math.min(carry, Math.max(0, d - 0.05)) : carry;
+      }, {once: true});
+    }
+    note.hidden = true;
+  } else {
+    stopVideo();
+    img.hidden = false;
+    if (p.thumb_rel) img.src = thumbUrl(p.thumb_rel);
+    else img.removeAttribute("src");
+    note.hidden = !isVideo(p);
+    note.textContent = isVideo(p)
+      ? `Video${p.duration_s != null ? " · " + fmtDuration(p.duration_s) : ""}. Playback needs live review: run keepshot on this folder.`
+      : "";
+  }
+}
+function stopVideo() {
+  const video = $("lbVideo");
+  video.pause();
+  video.removeAttribute("src");
+  video.removeAttribute("poster");
+  video.load();  // release the connection to the server
+  video.hidden = true;
+}
+
 function updateLightbox() {
   const p = current;
   const index = visiblePhotos.indexOf(anchor);
-  $("lbImg").src = thumbUrl(p.thumb_rel);
+  showMedia(p);
   $("lbImg").alt = $("lbTitle").textContent = p.name;
   $("position").textContent = p === anchor ? `${index + 1} / ${visiblePhotos.length}` : "Comparing";
   $("lbPrev").disabled = index === 0;
   $("lbNext").disabled = index === visiblePhotos.length - 1;
   $("prevGroup").disabled = !groupTarget(-1);
   $("nextGroup").disabled = !groupTarget(1);
-  const notes = [p.captured_at.replace("T", " "), p.note && "AI · " + p.note].filter(Boolean);
+  const aiNote = p.note && (p.evaluation_status && p.evaluation_status !== "evaluated" ? p.note : "AI · " + p.note);
+  const notes = [p.captured_at.replace("T", " "), isVideo(p) && fmtDuration(p.duration_s), aiNote].filter(Boolean);
   $("info").innerHTML = `${esc(inGroup(p) ? groupLabel(p) : p.name)}${p.decision !== p.original ? " · Edited" : ""}
     <div>${esc(notes.join(" · "))}</div>`;
   const strip = $("strip");
@@ -492,7 +580,7 @@ function updateLightbox() {
     strip.replaceChildren();
     for (const frame of frames) {
       const btn = document.createElement("button");
-      btn.innerHTML = `<img src="${esc(thumbUrl(frame.thumb_rel))}" alt="${esc(frame.name)}">`;
+      btn.innerHTML = poster(frame, false);
       btn.onclick = () => show(frame);
       strip.append(btn);
     }
@@ -568,7 +656,7 @@ $("finishBtn").onclick = async () => {
     finished = true;
     if (lightbox.open) lightbox.close();
     const n = Number(data.saved) || 0;
-    const photos = n === 1 ? "photo" : "photos";
+    const photos = videoCount ? (n === 1 ? "file" : "files") : (n === 1 ? "photo" : "photos");
     $("done").textContent = data.dest
       ? `Saved ${n} ${photos} to ${data.dest}. You can close this tab.`
       : `Saved ${n} Keep ${photos}. You can close this tab.`;
@@ -595,6 +683,8 @@ $("lbActions").querySelectorAll("[data-act]").forEach(btn => {
 });
 $("lbClose").onclick = () => lightbox.close();
 lightbox.onclose = () => {
+  stopVideo();
+  shownMedia = null;
   focusCard(anchor);
   anchor = current = null;
 };
@@ -608,6 +698,15 @@ window.addEventListener("keydown", e => {
   if (e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.key.toLowerCase() === "z" && !e.repeat) return undo();
   if (!lightbox.open) return;
+  if (e.key === " " && isVideo(current) && !$("lbVideo").hidden) {
+    // Let the focused <video> handle its own Space to avoid a double toggle.
+    if (e.target === $("lbVideo")) return;
+    e.preventDefault();
+    const video = $("lbVideo");
+    if (video.paused) video.play().catch(() => {});
+    else video.pause();
+    return;
+  }
   if (e.key.startsWith("Arrow")) e.preventDefault();
   if (e.key === "ArrowDown") return show(groupTarget(1));
   if (e.key === "ArrowUp") return show(groupTarget(-1));

@@ -25,7 +25,7 @@ def test_judge_cluster_singleton_sends_single_keep_or_bad_question(tmp_path):
     assert tokens == 1000
     assert recs[0]["name"] == "A.JPG"
     assert recs[0]["decision"] == "keep"
-    assert (tmp_path / "thumbs" / "A.jpg").exists()
+    assert (tmp_path / "thumbs" / "A.JPG.jpg").exists()
 
 
 def test_judge_cluster_multi_evaluates_each_index_independently(tmp_path):

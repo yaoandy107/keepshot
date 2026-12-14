@@ -87,6 +87,120 @@ def _format_note(choice: str, probs: dict[str, float]) -> str:
     return f"Keep ({probs.get('keep', 0.0):.0%})"
 
 
+# Shared, general visual criteria (any camera roll: travel, people, street, food, pets, daily life).
+KEEP_CRITERION = (
+    "Shows a distinct subject, composition, angle, expression, or moment not covered by "
+    "another item in the group, or is the best version among near-identical retakes."
+)
+DUPLICATE_CRITERION = (
+    "Near-identical retake of the same subject and framing as another item in the group "
+    "that is sharper or better composed, and adds nothing new."
+)
+BAD_CRITERION = (
+    "Obvious technical failure: severe unintentional motion blur, missed focus on the main "
+    "subject, accidental floor/pocket/lens-cap framing, or severely over/underexposed."
+)
+
+PHOTO_GROUP_CONTEXT = (
+    "These {n} photos were taken close together in time and look similar. Some may be "
+    "retakes of the same shot; others may show different subjects or moments.\n"
+    "Policy: keep by default. Drop only redundant retakes or obvious technical failures. "
+    "Judge each photo only by what is visible. If retakes are equally good, keep the later one."
+)
+PHOTO_SINGLE_CONTEXT = (
+    "Policy: keep by default. Drop this photo only if it is an obvious technical failure. "
+    "Judge only by what is visible."
+)
+
+VIDEO_GROUP_CONTEXT = (
+    "These {n} short video clips were recorded close together in time and look similar. "
+    "Some may be retakes of the same shot; others may show different moments.\n"
+    "The clips are low-resolution, low-frame-rate previews with NO audio track: do not "
+    "judge or assume anything about speech, sound, or audio quality.\n"
+    "Compare camera steadiness, framing, focus, whether the action is complete, and "
+    "interruptions (people walking through, obstructions, abrupt cuts).\n"
+    "Do NOT prefer a clip because it was recorded later; a later take can be worse.\n"
+    "Policy: keep by default. Keep every clip that shows a distinct moment, and keep a clip "
+    "whenever you are uncertain."
+)
+VIDEO_BAD_CRITERION = (
+    "Obvious technical failure: accidental recording (floor, pocket, or covered lens), "
+    "badly out of focus throughout, severely over/underexposed, or so shaky the subject "
+    "cannot be followed."
+)
+
+
+def _photo_questions(name: str, idx: int, is_multi: bool) -> dict[str, Any]:
+    if is_multi:
+        return {
+            "type": "choice",
+            "instructions": f"Decide what to do with Photo {idx} ({name}).",
+            "criteria": {
+                "keep": KEEP_CRITERION,
+                "drop_duplicate": DUPLICATE_CRITERION,
+                "drop_bad": BAD_CRITERION,
+            },
+        }
+    return {
+        "type": "choice",
+        "instructions": f"Decide what to do with Photo {idx} ({name}).",
+        "criteria": {
+            "keep": "Usable photo with no obvious technical failure.",
+            "drop_bad": BAD_CRITERION,
+        },
+    }
+
+
+def _make_records(
+    items: list[PhotoInfo],
+    answers: list[Any],
+    prefer_later_on_tie: bool,
+    extra: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Turn per-item answers into results.json records and apply the keep-by-default rules."""
+    records: list[dict[str, Any]] = []
+    for item, ans in zip(items, answers, strict=True):
+        probs = {k: round(float(v), 4) for k, v in (ans.probabilities or {}).items()}
+        choice = str(ans.choice)
+        keep_prob = probs.get("keep", 0.0)
+        decision = "keep" if (choice == "keep" or keep_prob >= BORDERLINE_KEEP_PROB) else "reject"
+        rec = {
+            "name": item.name,
+            "source_path": str(item.path),
+            "thumb_rel": f"thumbs/{item.thumb_name}",
+            "captured_at": item.captured_at.isoformat(timespec="seconds"),
+            "size_bytes": item.size_bytes,
+            "cluster_id": item.cluster_id,
+            "cluster_members": [p.name for p in items],
+            "choice": choice,
+            "keep_prob": keep_prob,
+            "dup_prob": probs.get("drop_duplicate", 0.0),
+            "bad_prob": probs.get("drop_bad", 0.0),
+            "confidence": round(float(ans.confidence or 0.0), 4),
+            "decision": decision,
+            "note": _format_note(choice if decision == "reject" else "keep", probs),
+        }
+        rec.update(extra or {})
+        records.append(rec)
+
+    # Symmetry safety net: never drop EVERY item of a multi-item group as duplicate
+    # unless every item is genuinely unusable (`drop_bad`).
+    if len(items) > 1 and not any(r["decision"] == "keep" for r in records):
+        candidates = [r for r in records if r["choice"] != "drop_bad"]
+        if candidates:
+            if prefer_later_on_tie:
+                _, best = max(enumerate(candidates), key=lambda x: (x[1]["keep_prob"], x[0]))
+            else:  # highest keep_prob, first on tie
+                best = max(candidates, key=lambda r: r["keep_prob"])
+            best["decision"] = "keep"
+            best["note"] = (
+                "Kept (best frame in group)"
+                if prefer_later_on_tie
+                else ("Kept (best take in group)")
+            )
+    return records
+
+
 def judge_cluster(
     client: genai.Client,
     cluster: list[PhotoInfo],
@@ -94,46 +208,15 @@ def judge_cluster(
     max_size: int = 1024,
     model: str = DEFAULT_MODEL,
 ) -> tuple[list[dict[str, Any]], int]:
-    """Evaluate a 1..N visual cluster in a single Gemini Decision 1 call.
+    """Evaluate a 1..N visual photo cluster in a single Gemini Decision 1 call.
 
     Each photo gets its own independent `choice` question conditioned on the entire
-    cluster, so distinct dishes/products can all be kept while redundant retakes of
-    the exact same subject are dropped.
+    cluster, so distinct subjects can all be kept while redundant retakes are dropped.
     """
     is_multi = len(cluster) > 1
-    content: list[dict[str, Any]] = []
+    context = PHOTO_GROUP_CONTEXT.format(n=len(cluster)) if is_multi else PHOTO_SINGLE_CONTEXT
+    content: list[dict[str, Any]] = [{"type": "text", "text": context}]
     questions: dict[str, dict[str, Any]] = {}
-
-    if is_multi:
-        content.append(
-            {
-                "type": "text",
-                "text": (
-                    f"These {len(cluster)} photos were taken in the same session and may contain "
-                    "retakes of the same subject OR different dishes/products/moments.\n"
-                    "User's culling philosophy: KEEP BY DEFAULT. Only drop redundant near-duplicates "
-                    "or genuinely unusable mistakes.\n"
-                    "- Keep EVERY distinct dish, product, package, label, angle, or meal progression. "
-                    "Different items on the same table or counter are NEVER duplicates.\n"
-                    "- Keep interesting, funny, or intentional candid moments (e.g. a pet entering the frame).\n"
-                    "- For near-identical retakes of the EXACT same subject and framing, KEEP ONLY the single "
-                    "best-composed, sharpest frame (tie-break if visually equal: prefer the later/higher-numbered shot) "
-                    "and mark the redundant retakes drop_duplicate."
-                ),
-            }
-        )
-    else:
-        content.append(
-            {
-                "type": "text",
-                "text": (
-                    "User's culling philosophy: KEEP BY DEFAULT for a personal Google Photos library. "
-                    "Keep every decent, distinct, or interesting/funny/candid photo (including pets entering the frame). "
-                    "Only drop genuinely unusable technical mistakes (severe unintentional blur with no charm, "
-                    "accidental floor/pocket shot, or completely ruined exposure)."
-                ),
-            }
-        )
 
     for idx, photo in enumerate(cluster, start=1):
         thumb_bytes = make_thumbnail(photo.path, thumbs_dir / photo.thumb_name, max_size=max_size)
@@ -146,78 +229,95 @@ def judge_cluster(
                 "mime_type": "image/jpeg",
             }
         )
-        if is_multi:
-            questions[f"photo_{idx}"] = {
-                "type": "choice",
-                "instructions": (
-                    f"For Photo {idx} ({photo.name}) in this group, should it be kept, dropped as a redundant duplicate "
-                    "of another better/later photo of the exact same subject in this group, or dropped as unusable?"
-                ),
-                "criteria": {
-                    "keep": (
-                        "Keep: distinct dish/product/package/angle, interesting/funny/pet candid moment, "
-                        "OR the single best-framed, sharpest frame (prefer latest on tie) among near-identical retakes."
-                    ),
-                    "drop_duplicate": (
-                        "Drop duplicate: redundant near-identical retake of the EXACT same subject and framing "
-                        "as another sharper, better-framed, or later photo in this group (with no new interesting element)."
-                    ),
-                    "drop_bad": (
-                        "Drop unusable: severe unintentional blur/missed focus with no charm, "
-                        "accidental pocket/floor shot, or completely ruined exposure."
-                    ),
-                },
-            }
-        else:
-            questions[f"photo_{idx}"] = {
-                "type": "choice",
-                "instructions": f"Should Photo {idx} ({photo.name}) be kept or dropped as genuinely unusable?",
-                "criteria": {
-                    "keep": "Keep by default: usable personal photo, food/product shot, or interesting/funny/pet candid.",
-                    "drop_bad": (
-                        "Drop unusable: severe unintentional blur with no charm, "
-                        "accidental floor/pocket shot, or completely ruined exposure."
-                    ),
-                },
-            }
+        questions[f"photo_{idx}"] = _photo_questions(photo.name, idx, is_multi)
 
     response = client.decisions.create(model=model, input=content, questions=questions)
     tokens = _extract_input_tokens(response)
-    keys = [f"photo_{i}" for i in range(1, len(cluster) + 1)]
-    answers = _answers(response, *keys)
+    answers = _answers(response, *questions)
+    records = _make_records(cluster, answers, prefer_later_on_tie=True)
+    for rec in records:
+        rec["kind"] = "photo"
+        rec["evaluation_status"] = "evaluated"
+    return records, tokens
 
-    records: list[dict[str, Any]] = []
-    for photo, ans in zip(cluster, answers, strict=True):
-        probs = {k: round(float(v), 4) for k, v in (ans.probabilities or {}).items()}
-        choice = str(ans.choice)
-        keep_prob = probs.get("keep", 0.0)
-        decision = "keep" if (choice == "keep" or keep_prob >= BORDERLINE_KEEP_PROB) else "reject"
-        records.append(
+
+def judge_video_cluster(
+    client: genai.Client,
+    cluster: list[PhotoInfo],
+    proxies: list[bytes],
+    model: str = DEFAULT_MODEL,
+) -> tuple[list[dict[str, Any]], int]:
+    """Evaluate a group of 2..N short video retakes from their muted MP4 proxies in one call.
+
+    Clips are labelled by position only (no timestamps) so the model cannot favor later takes.
+    """
+    if len(cluster) < 2 or len(cluster) != len(proxies):
+        raise ValueError("judge_video_cluster needs >= 2 clips with one proxy each")
+    content: list[dict[str, Any]] = [
+        {"type": "text", "text": VIDEO_GROUP_CONTEXT.format(n=len(cluster))}
+    ]
+    questions: dict[str, dict[str, Any]] = {}
+    for idx, (clip, proxy) in enumerate(zip(cluster, proxies, strict=True), start=1):
+        dur = f"{clip.duration_s:.1f}s" if clip.duration_s else "unknown length"
+        content.append({"type": "text", "text": f"Clip {idx} ({dur}):"})
+        content.append(
             {
-                "name": photo.name,
-                "source_path": str(photo.path),
-                "thumb_rel": f"thumbs/{photo.thumb_name}",
-                "captured_at": photo.captured_at.isoformat(timespec="seconds"),
-                "size_bytes": photo.size_bytes,
-                "cluster_id": photo.cluster_id,
-                "cluster_members": [p.name for p in cluster],
-                "choice": choice,
-                "keep_prob": keep_prob,
-                "dup_prob": probs.get("drop_duplicate", 0.0),
-                "bad_prob": probs.get("drop_bad", 0.0),
-                "confidence": round(float(ans.confidence or 0.0), 4),
-                "decision": decision,
-                "note": _format_note(choice if decision == "reject" else "keep", probs),
+                "type": "video",
+                "mime_type": "video/mp4",
+                "data": base64.b64encode(proxy).decode("ascii"),
+                "resolution": "low",
             }
         )
+        questions[f"clip_{idx}"] = {
+            "type": "choice",
+            "instructions": f"Decide what to do with Clip {idx}.",
+            "criteria": {
+                "keep": (
+                    "Shows a distinct moment or action not covered by another clip, is the "
+                    "best take among near-identical retakes, or the choice is uncertain."
+                ),
+                "drop_duplicate": (
+                    "Clearly redundant retake of the same moment and framing as another clip "
+                    "in the group that is steadier, better framed, sharper, or more complete."
+                ),
+                "drop_bad": VIDEO_BAD_CRITERION,
+            },
+        }
 
-    # Symmetry safety net: never drop EVERY frame of a multi-photo cluster as duplicate
-    # unless every frame is genuinely unusable (`drop_bad`).
-    if is_multi and not any(r["decision"] == "keep" for r in records):
-        candidates = [r for r in records if r["choice"] != "drop_bad"]
-        if candidates:
-            _, best = max(enumerate(candidates), key=lambda x: (x[1]["keep_prob"], x[0]))
-            best["decision"] = "keep"
-            best["note"] = "Kept (best frame in group)"
-
+    response = client.decisions.create(model=model, input=content, questions=questions)
+    tokens = _extract_input_tokens(response)
+    answers = _answers(response, *questions)
+    extra = {"kind": "video", "evaluation_status": "evaluated"}
+    records = _make_records(cluster, answers, prefer_later_on_tie=False, extra=extra)
+    for rec, clip in zip(records, cluster, strict=True):
+        rec["duration_s"] = clip.duration_s
     return records, tokens
+
+
+def manual_video_record(
+    clip: PhotoInfo,
+    cluster: list[PhotoInfo],
+    note: str,
+    status: str,
+    has_poster: bool,
+) -> dict[str, Any]:
+    """A Keep record for a video that was not sent to Gemini (still playable and rejectable)."""
+    return {
+        "name": clip.name,
+        "source_path": str(clip.path),
+        "thumb_rel": f"thumbs/{clip.thumb_name}" if has_poster else "",
+        "captured_at": clip.captured_at.isoformat(timespec="seconds"),
+        "size_bytes": clip.size_bytes,
+        "cluster_id": clip.cluster_id,
+        "cluster_members": [c.name for c in cluster],
+        "choice": "keep",
+        "keep_prob": None,
+        "dup_prob": None,
+        "bad_prob": None,
+        "confidence": None,
+        "decision": "keep",
+        "note": note,
+        "kind": "video",
+        "duration_s": clip.duration_s,
+        "evaluation_status": status,
+    }

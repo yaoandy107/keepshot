@@ -43,7 +43,7 @@ class Live:
         status, page = self.request("GET", "/")
         assert status == 200
         self.page = page.decode()
-        self.token = re.search(r'const LIVE = \{"token": "([^"]+)"\}', self.page).group(1)
+        self.token = re.search(r'const LIVE = \{"token": "([^"]+)"', self.page).group(1)
         return self
 
     def request(self, method, path, body=None, headers=None):
@@ -209,3 +209,24 @@ def test_dest_that_is_or_contains_source_is_rejected(shoot, no_client, dest):
     target = shoot.parent if dest == "parent" else shoot
     assert main([str(shoot), "--no-review", "--dest", str(target)]) == 1
     assert sorted(p.name for p in shoot.iterdir()) == ["A.JPG", "B.JPG", "C.JPG"]
+
+
+def test_live_review_streams_original_videos_by_opaque_id(
+    shoot, tmp_path, fake_client, monkeypatch
+):
+    monkeypatch.setattr(cli, "find_tools", lambda: None)
+    monkeypatch.setattr(cli, "reveal_folder", lambda path: None)
+    (shoot / "D.MOV").write_bytes(bytes(range(256)) * 4)
+    run = Live([str(shoot), "--out", str(tmp_path / "out"), "--workers", "1", "--ext", "jpg,mov"])
+    monkeypatch.setattr(cli.webbrowser, "open", run.urls.put)
+    run.start()
+
+    media = json.loads(re.search(r'"media": (\{[^}]*\})', run.page).group(1))
+    assert list(media) == ["D.MOV"]
+    status, body = run.request("GET", f"/media/{media['D.MOV']}", headers={"Range": "bytes=4-7"})
+    assert status == 206 and body == bytes([4, 5, 6, 7])
+
+    assert run.finish(["A.JPG", "B.JPG", "C.JPG"], ["D.MOV"])[0] == 200
+    assert run.join() == 0
+    staged = sorted(p.name for p in (tmp_path / "out" / "to_upload").iterdir())
+    assert staged == ["A.JPG", "B.JPG", "C.JPG"]

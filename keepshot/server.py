@@ -5,11 +5,12 @@ from __future__ import annotations
 import hmac
 import json
 import os
+import re
 import secrets
 import subprocess
 import sys
 import threading
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
@@ -18,6 +19,39 @@ from urllib.parse import unquote, urlsplit
 
 TOKEN_HEADER = "X-Keepshot-Token"
 MAX_BODY_BYTES = 8 * 1024 * 1024
+STREAM_CHUNK_BYTES = 64 * 1024
+# .mov is served as video/mp4: same ISO media container, and far more browsers will play it.
+VIDEO_TYPES = {".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/mp4"}
+_RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
+
+
+def parse_range(header: str | None, size: int) -> tuple[int, int] | bool | None:
+    """Parse a single `Range: bytes=...` header against a file of `size` bytes.
+
+    Returns (start, end) inclusive, None to serve the whole file (no/ignored header,
+    e.g. multiple ranges), or False when the range cannot be satisfied (416).
+    """
+    if not header:
+        return None
+    m = _RANGE_RE.match(header.strip())
+    if not m:
+        return None
+    first, last = m.groups()
+    if not first and not last:
+        return None
+    if not first:  # suffix range: last N bytes
+        n = int(last)
+        if n == 0 or size == 0:
+            return False
+        return max(0, size - n), size - 1
+    start = int(first)
+    end = int(last) if last else size - 1
+    if last and end < start:
+        return None
+    if start >= size:
+        return False
+    return start, min(end, size - 1)
+
 
 # (keep_names) -> JSON-able result shown to the user, e.g. {"saved": 3, "dest": "/x"}.
 FinishHandler = Callable[[list[str]], dict[str, Any]]
@@ -66,6 +100,7 @@ class ReviewServer:
         thumbs_dir: Path,
         photo_names: Collection[str],
         on_finish: FinishHandler,
+        media_files: Mapping[str, Path] | None = None,
     ):
         self.token = secrets.token_urlsafe(32)
         self.thumbs_dir = thumbs_dir.resolve()
@@ -74,7 +109,15 @@ class ReviewServer:
         self.finished = threading.Event()
         self.result: dict[str, Any] | None = None
         self._finish_lock = threading.Lock()
-        self._page = render_page({"token": self.token}).encode("utf-8")
+        # Opaque per-session IDs: the browser never sends a filesystem path.
+        self.media: dict[str, Path] = {}
+        media_ids: dict[str, str] = {}
+        for name, path in (media_files or {}).items():
+            media_id = secrets.token_urlsafe(12)
+            self.media[media_id] = Path(path)
+            media_ids[name] = media_id
+        self.media_ids = media_ids
+        self._page = render_page({"token": self.token, "media": media_ids}).encode("utf-8")
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), self._handler_class())
         self.httpd.daemon_threads = True
         self.port = self.httpd.server_address[1]
@@ -145,6 +188,9 @@ class ReviewServer:
                 if path == "/":
                     self._send(HTTPStatus.OK, server._page, "text/html; charset=utf-8")
                     return
+                if path.startswith("/media/"):
+                    self._media(path[len("/media/") :])
+                    return
                 thumb = self._thumb_path(path)
                 if thumb is None:
                     self._json(HTTPStatus.NOT_FOUND, {"error": "Not found."})
@@ -152,6 +198,52 @@ class ReviewServer:
                 self._send(HTTPStatus.OK, thumb.read_bytes(), "image/jpeg")
 
             do_HEAD = do_GET
+
+            def _media(self, media_id: str) -> None:
+                path = server.media.get(media_id)
+                try:
+                    size = path.stat().st_size if path is not None and path.is_file() else -1
+                except OSError:
+                    size = -1
+                if path is None or size < 0:
+                    self._json(HTTPStatus.NOT_FOUND, {"error": "Not found."})
+                    return
+                rng = parse_range(self.headers.get("Range"), size)
+                if rng is False:
+                    self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.end_headers()
+                    return
+                start, end = rng if rng else (0, size - 1)
+                length = max(0, end - start + 1)
+                try:
+                    self.send_response(HTTPStatus.PARTIAL_CONTENT if rng else HTTPStatus.OK)
+                    content_type = VIDEO_TYPES.get(path.suffix.lower(), "application/octet-stream")
+                    self.send_header("Content-Type", content_type)
+                    self.send_header("Content-Length", str(length))
+                    self.send_header("Accept-Ranges", "bytes")
+                    if rng:
+                        self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.end_headers()
+                    if self.command == "HEAD" or not length:
+                        return
+                    with path.open("rb") as fh:
+                        fh.seek(start)
+                        remaining = length
+                        while remaining > 0:
+                            chunk = fh.read(min(STREAM_CHUNK_BYTES, remaining))
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                            remaining -= len(chunk)
+                except OSError:
+                    # Browsers abort media requests constantly while scrubbing
+                    # (broken pipe / reset); just drop the connection quietly.
+                    self.close_connection = True
 
             def _thumb_path(self, path: str) -> Path | None:
                 if not path.startswith("/thumbs/"):

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import shutil
+import subprocess
 import threading
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -117,3 +119,50 @@ def no_client(monkeypatch: pytest.MonkeyPatch) -> None:
         raise AssertionError("API client must not be created")
 
     monkeypatch.setattr(cli, "create_client", _boom)
+
+
+FFMPEG = shutil.which("ffmpeg") and shutil.which("ffprobe")
+needs_ffmpeg = pytest.mark.skipif(not FFMPEG, reason="ffmpeg/ffprobe not installed")
+
+
+def make_video(
+    path: Path,
+    created: datetime | None = None,
+    duration: float = 2.0,
+    source: str = "testsrc=size=320x180:rate=12",
+) -> Path:
+    """Render a tiny H.264 clip with ffmpeg; `created` is a naive local time."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", source, "-t", str(duration)]
+    if created:
+        utc = created.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.000000Z")
+        cmd += ["-metadata", f"creation_time={utc}"]
+    cmd += ["-c:v", "libx264", "-pix_fmt", "yuv420p", str(path)]
+    subprocess.run(cmd, check=True, capture_output=True)
+    return path
+
+
+class FakeTTY:
+    def isatty(self) -> bool:
+        return True
+
+
+@pytest.fixture
+def tty(monkeypatch: pytest.MonkeyPatch):
+    """Pretend stdin is a terminal and feed scripted answers to input()."""
+    answers: list[str | BaseException] = []
+    prompts: list[str] = []
+
+    def fake_input(prompt: str = "") -> str:
+        prompts.append(prompt)
+        if not answers:
+            raise AssertionError(f"unexpected prompt: {prompt!r}")
+        nxt = answers.pop(0)
+        if isinstance(nxt, BaseException):
+            raise nxt
+        return nxt
+
+    monkeypatch.setattr(cli.sys, "stdin", FakeTTY())
+    monkeypatch.setattr("builtins.input", fake_input)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    return SimpleNamespace(answers=answers, prompts=prompts)

@@ -24,7 +24,7 @@ def test_scan_sorts_by_exif_time_and_ignores_non_jpgs(tmp_path):
 
     assert [p.name for p in photos] == ["C.JPG", "A.JPG", "B.jpeg"]
     assert photos[0].captured_at == T0
-    assert photos[0].thumb_name == "C.jpg"
+    assert photos[0].thumb_name == "C.JPG.jpg"
 
 
 def test_recursive_scan_uses_relative_names_and_skips_output_dir(tmp_path):
@@ -36,7 +36,7 @@ def test_recursive_scan_uses_relative_names_and_skips_output_dir(tmp_path):
     photos = scan_photos(tmp_path, recursive=True, exclude=(out,))
 
     assert [p.name for p in photos] == ["day1/IMG.JPG", "day2/IMG.JPG"]
-    assert [p.thumb_name for p in photos] == ["day1__IMG.jpg", "day2__IMG.jpg"]
+    assert [p.thumb_name for p in photos] == ["day1__IMG.JPG.jpg", "day2__IMG.JPG.jpg"]
 
 
 def test_same_stem_different_extension_gets_distinct_thumbnails(tmp_path):

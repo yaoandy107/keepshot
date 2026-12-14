@@ -1,7 +1,9 @@
-"""Photo discovery, EXIF timestamp parsing, visual clustering, and thumbnail generation."""
+"""Media discovery, EXIF timestamp parsing, visual clustering, and thumbnail generation."""
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import io
 import math
 import os
@@ -13,7 +15,21 @@ from pathlib import Path
 
 from PIL import Image, ImageOps
 
-DEFAULT_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff"})
+# Supported format groups in display order: (label, kind, suffixes). Only true aliases share
+# a group (JPEG = .jpg/.jpeg); MOV and MP4 stay separate so users can pick either.
+FORMAT_GROUPS: tuple[tuple[str, str, frozenset[str]], ...] = (
+    ("JPEG", "photo", frozenset({".jpg", ".jpeg"})),
+    ("PNG", "photo", frozenset({".png"})),
+    ("WEBP", "photo", frozenset({".webp"})),
+    ("TIFF", "photo", frozenset({".tif", ".tiff"})),
+    ("MOV", "video", frozenset({".mov"})),
+    ("MP4", "video", frozenset({".mp4", ".m4v"})),
+)
+PHOTO_SUFFIXES = frozenset().union(*(s for _, kind, s in FORMAT_GROUPS if kind == "photo"))
+VIDEO_SUFFIXES = frozenset().union(*(s for _, kind, s in FORMAT_GROUPS if kind == "video"))
+SUPPORTED_SUFFIXES = PHOTO_SUFFIXES | VIDEO_SUFFIXES
+# Unattended runs default to photos only so scripts never copy gigabytes of video unasked.
+DEFAULT_SUFFIXES = PHOTO_SUFFIXES
 JPG_SUFFIXES = frozenset({".jpg", ".jpeg"})
 EXIF_SUB_IFD = 0x8769
 EXIF_DATE_TAGS = (
@@ -29,6 +45,8 @@ MAX_CLUSTER_SIZE = 8
 
 @dataclass
 class PhotoInfo:
+    """One photo or video file. Videos carry `kind="video"` and an optional duration."""
+
     path: Path
     # Path relative to the scanned folder (POSIX style). Equal to the bare
     # filename for non-recursive scans, which keeps results.json keys stable.
@@ -37,18 +55,72 @@ class PhotoInfo:
     size_bytes: int
     cluster_id: int = -1
     thumb_name: str = ""
+    kind: str = "photo"
+    duration_s: float | None = None
 
     def __post_init__(self) -> None:
         if not self.thumb_name:
             self.thumb_name = default_thumb_name(self.name)
 
 
+MediaInfo = PhotoInfo
 VisualFeature = tuple[list[float], list[int]]
 
 
+def flat_media_key(name: str) -> str:
+    """Flatten a relative media name, keeping its extension (`a/B.JPG` -> `a__B.JPG`).
+
+    Keeping the extension means `DSCF1234.JPG` and `DSCF1234.MOV` can never share a
+    cached thumbnail or proxy file.
+    """
+    return "__".join(Path(name).parts)
+
+
 def default_thumb_name(name: str) -> str:
-    """Flatten a relative photo name into a thumbnail filename (`a/B.JPG` -> `a__B.jpg`)."""
-    return "__".join(Path(name).with_suffix("").parts) + ".jpg"
+    """Thumbnail filename for a relative media name (`a/B.JPG` -> `a__B.JPG.jpg`)."""
+    return flat_media_key(name) + ".jpg"
+
+
+def _unique_thumb_name(name: str, used: set[str]) -> str:
+    thumb = default_thumb_name(name)
+    if thumb.lower() in used:
+        # Case-only twins (IMG.JPG vs img.jpg) on a case-insensitive output disk.
+        digest = hashlib.sha1(name.encode("utf-8")).hexdigest()[:8]
+        thumb = f"{flat_media_key(name)}.{digest}.jpg"
+    used.add(thumb.lower())
+    return thumb
+
+
+def format_group(suffix: str) -> tuple[str, str] | None:
+    """Return (label, kind) for a supported suffix, or None."""
+    suffix = suffix.lower()
+    for label, kind, suffixes in FORMAT_GROUPS:
+        if suffix in suffixes:
+            return label, kind
+    return None
+
+
+@dataclass
+class FormatCount:
+    label: str
+    kind: str
+    suffixes: frozenset[str]
+    count: int = 0
+    size_bytes: int = 0
+
+
+@dataclass
+class Inventory:
+    """One walk of the input folder: every candidate file plus per-format totals."""
+
+    files: list[Path]
+    groups: list[FormatCount]  # supported groups that are present, in FORMAT_GROUPS order
+    skipped: dict[str, int]  # unsupported extension (e.g. ".RAF") -> count
+
+    def suffixes(self, kind: str | None = None) -> frozenset[str]:
+        return frozenset().union(
+            *(g.suffixes for g in self.groups if kind is None or g.kind == kind)
+        )
 
 
 def normalize_suffixes(exts: Collection[str]) -> frozenset[str]:
@@ -79,11 +151,16 @@ def discover_photos(
     so thumbnails and staged copies are never re-ingested as source photos.
     """
     allowed = frozenset(s.lower() for s in suffixes)
+    return [p for p in _walk_files(input_dir, recursive, exclude) if p.suffix.lower() in allowed]
+
+
+def _walk_files(input_dir: Path, recursive: bool, exclude: tuple[Path, ...]) -> list[Path]:
+    """All regular, non-hidden files with an extension, sorted by relative path."""
     excluded = tuple(p.resolve() for p in exclude)
     pattern = "**/*" if recursive else "*"
     found: list[Path] = []
     for p in input_dir.glob(pattern):
-        if p.name.startswith("._") or p.suffix.lower() not in allowed:
+        if p.name.startswith(".") or not p.suffix:
             continue
         if not p.is_file():
             continue
@@ -91,6 +168,29 @@ def discover_photos(
             continue
         found.append(p)
     return sorted(found, key=lambda p: p.relative_to(input_dir).as_posix().lower())
+
+
+def inventory_media(
+    input_dir: Path,
+    recursive: bool = False,
+    exclude: tuple[Path, ...] = (),
+) -> Inventory:
+    """Walk input_dir once and count supported files per format group plus skipped files."""
+    files = _walk_files(input_dir, recursive, exclude)
+    counts = {label: FormatCount(label, kind, sfx) for label, kind, sfx in FORMAT_GROUPS}
+    skipped: dict[str, int] = {}
+    for p in files:
+        group = format_group(p.suffix)
+        if group is None:
+            ext = p.suffix.upper()
+            skipped[ext] = skipped.get(ext, 0) + 1
+            continue
+        fc = counts[group[0]]
+        fc.count += 1
+        with contextlib.suppress(OSError):
+            fc.size_bytes += p.stat().st_size
+    groups = [fc for fc in counts.values() if fc.count]
+    return Inventory(files=files, groups=groups, skipped=dict(sorted(skipped.items())))
 
 
 def discover_jpgs(
@@ -134,28 +234,39 @@ def scan_photos(
     recursive: bool = False,
     exclude: tuple[Path, ...] = (),
     suffixes: Collection[str] = DEFAULT_SUFFIXES,
+    files: list[Path] | None = None,
 ) -> list[PhotoInfo]:
-    """Discover photos and sort them chronologically."""
-    photos: list[PhotoInfo] = []
+    """Discover photos and videos matching `suffixes` and sort them chronologically.
+
+    Pass `files` (from `inventory_media`) to reuse an earlier folder walk. Videos get
+    `kind="video"` and an mtime timestamp here; `keepshot.video` refines it via ffprobe.
+    """
+    allowed = frozenset(s.lower() for s in suffixes)
+    if files is None:
+        files = _walk_files(input_dir, recursive, exclude)
+    items: list[PhotoInfo] = []
     used_thumbs: set[str] = set()
-    for p in discover_photos(input_dir, recursive=recursive, exclude=exclude, suffixes=suffixes):
+    for p in files:
+        suffix = p.suffix.lower()
+        if suffix not in allowed:
+            continue
         name = p.relative_to(input_dir).as_posix()
-        thumb = default_thumb_name(name)
-        if thumb.lower() in used_thumbs:
-            # e.g. IMG_1.JPG and IMG_1.jpeg in the same folder
-            thumb = name.replace("/", "__") + ".jpg"
-        used_thumbs.add(thumb.lower())
-        photos.append(
+        stat = p.stat()
+        is_video = suffix in VIDEO_SUFFIXES
+        items.append(
             PhotoInfo(
                 path=p,
                 name=name,
-                captured_at=read_capture_time(p),
-                size_bytes=p.stat().st_size,
-                thumb_name=thumb,
+                captured_at=(
+                    datetime.fromtimestamp(stat.st_mtime) if is_video else read_capture_time(p)
+                ),
+                size_bytes=stat.st_size,
+                thumb_name=_unique_thumb_name(name, used_thumbs),
+                kind="video" if is_video else "photo",
             )
         )
-    photos.sort(key=lambda x: (x.captured_at, x.name.lower()))
-    return photos
+    items.sort(key=lambda x: (x.captured_at, x.name.lower()))
+    return items
 
 
 def atomic_write_bytes(dest: Path, data: bytes) -> None:
@@ -297,3 +408,63 @@ def cluster_photos(
             final_clusters.append(group)
 
     return final_clusters
+
+
+DEFAULT_VIDEO_GAP_SECONDS = 90.0
+# Stricter than photos: whole clips must look alike, not just share a background.
+DEFAULT_VIDEO_SIM_THRESHOLD = 0.78
+MAX_VIDEO_GROUP_SIZE = 4
+
+
+def clip_similarity(frames: list[VisualFeature], anchor: list[VisualFeature]) -> float:
+    """Mean best-match similarity of each sampled frame against the anchor clip's frames."""
+    if not frames or not anchor:
+        return -1.0
+    best = [max(visual_similarity(f, a) for a in anchor) for f in frames]
+    return sum(best) / len(best)
+
+
+def cluster_videos(
+    videos: list[PhotoInfo],
+    frames: list[list[VisualFeature]],
+    gap_seconds: float = DEFAULT_VIDEO_GAP_SECONDS,
+    sim_threshold: float = DEFAULT_VIDEO_SIM_THRESHOLD,
+    max_group_size: int = MAX_VIDEO_GROUP_SIZE,
+    first_cluster_id: int = 0,
+) -> list[list[PhotoInfo]]:
+    """Group video retakes: a clip joins a group when it starts within `gap_seconds` of the
+    group's last clip ending AND its frames strongly match the group's first (anchor) clip.
+
+    Comparing against the anchor (not the previous clip) stops distinct scenes from chaining.
+    Clips without a known duration or frames always stay standalone.
+    """
+    order = sorted(
+        range(len(videos)), key=lambda i: (videos[i].captured_at, videos[i].name.lower())
+    )
+    groups: list[list[int]] = []
+    for idx in order:
+        clip = videos[idx]
+        best: list[int] | None = None
+        best_sim = sim_threshold
+        if clip.duration_s is not None and frames[idx]:
+            for group in groups:
+                last = videos[group[-1]]
+                if len(group) >= max_group_size or last.duration_s is None:
+                    continue
+                end = last.captured_at.timestamp() + last.duration_s
+                if clip.captured_at.timestamp() - end > gap_seconds:
+                    continue
+                sim = clip_similarity(frames[idx], frames[group[0]])
+                if sim >= best_sim:
+                    best, best_sim = group, sim
+        if best is not None:
+            best.append(idx)
+        else:
+            groups.append([idx])
+
+    out: list[list[PhotoInfo]] = []
+    for offset, group in enumerate(groups):
+        for i in group:
+            videos[i].cluster_id = first_cluster_id + offset
+        out.append([videos[i] for i in group])
+    return out

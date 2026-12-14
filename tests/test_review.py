@@ -1,4 +1,8 @@
 import re
+import shutil
+import subprocess
+
+import pytest
 
 from keepshot.review import render_review_html
 
@@ -45,8 +49,8 @@ def test_dynamic_text_is_escaped_in_card_and_filmstrip_markup():
         "esc(p.name)",
         "esc(p.note)",
         'src="${esc(thumbUrl(p.thumb_rel))}"',
-        'src="${esc(thumbUrl(frame.thumb_rel))}"',
-        'alt="${esc(frame.name)}"',
+        'alt="${esc(p.name)}"',
+        "btn.innerHTML = poster(frame, false);",
     ):
         assert expr in html
 
@@ -64,3 +68,47 @@ def test_review_ui_is_binary_keep_reject():
     html = render_review_html(_payload())
     assert 'const DECISIONS = ["keep", "reject"];' in html
     assert 'data-filter="maybe"' not in html
+
+
+def _video_payload():
+    payload = _payload()
+    payload["photos"].append(
+        {
+            "name": "DSCF0002.MOV",
+            "thumb_rel": "thumbs/DSCF0002.MOV.jpg",
+            "captured_at": "2026-11-22T10:00:05",
+            "cluster_id": 1,
+            "keep_prob": None,
+            "decision": "keep",
+            "note": "Kept (standalone video)",
+            "kind": "video",
+            "duration_s": 18.2,
+            "evaluation_status": "manual_only",
+        }
+    )
+    return payload
+
+
+def test_video_gallery_has_videos_filter_player_and_static_fallback():
+    html = render_review_html(_video_payload())
+    assert '<button data-filter="videos" hidden>' in html
+    assert '<video id="lbVideo" controls playsinline muted' in html
+    assert "Playback needs live review" in html
+    assert "const LIVE = null;" in html
+
+
+def test_live_page_carries_opaque_media_ids():
+    html = render_review_html(_video_payload(), {"token": "t", "media": {"DSCF0002.MOV": "abc"}})
+    assert 'const LIVE = {"token": "t", "media": {"DSCF0002.MOV": "abc"}};' in html
+    assert '"/media/" + encodeURIComponent(id)' in html
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="node not installed")
+@pytest.mark.parametrize("live", [None, {"token": "t", "media": {"DSCF0002.MOV": "abc"}}])
+def test_generated_script_is_valid_javascript(tmp_path, live):
+    html = render_review_html(_video_payload(), live)
+    script = html.split("<script>", 1)[1].rsplit("</script>", 1)[0]
+    js = tmp_path / "review.js"
+    js.write_text(script)
+    proc = subprocess.run(["node", "--check", str(js)], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
