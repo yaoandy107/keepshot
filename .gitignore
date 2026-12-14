@@ -1,0 +1,17 @@
+# Python / uv
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+
+# photo-cull output
+cull_output/
+keepshot_output/
+picks.json
+
+# OS
+.DS_Store
