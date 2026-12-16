@@ -930,7 +930,7 @@ def _unit_float(value: str) -> float:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="keepshot",
-        description="Keep-by-default photo and video deduplication powered by Gemini Decision 1.",
+        description="Keep-by-default photo and video deduplication powered by Gemini Decision 2.",
     )
     sub = parser.add_subparsers(dest="command")
 

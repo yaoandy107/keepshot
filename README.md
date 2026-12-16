@@ -1,6 +1,6 @@
 # keepshot
 
-Deduplicate camera rolls (photos and videos) and remove bad shots from the command line, powered by **Gemini Decision 1**.
+Deduplicate camera rolls (photos and videos) and remove bad shots from the command line, powered by **Gemini Decision 2**.
 
 `keepshot` groups visually similar retakes, keeps distinct scenes and candid moments, lets you review the picks in your browser, and hands you a folder of full-resolution originals ready to upload.
 
@@ -36,7 +36,7 @@ keepshot "/Volumes/NO NAME/DCIM/121_FUJI"   # stages into .../Photos/121_FUJI/
 ## How It Works
 
 1. **Visual + session grouping:** Creates 1024px thumbnails and clusters visually similar retakes taken within the same session.
-2. **Per-photo group decisions:** Evaluates each group in a single `gemini-decision-1` call (typical cost: ~$0.01 per 100 photos), marking each photo `Keep` or `Reject`.
+2. **Per-photo group decisions:** Evaluates each group in a single `gemini-decision-2` call (typical cost: ~$0.01 per 100 photos), marking each photo `Keep` or `Reject`.
 3. **Video retakes:** Clips that start within 90s of the previous clip ending and look alike are grouped (up to 4). Groups of clips up to 60s each are sent to Gemini as small muted 480px proxies, cached in `<out>/proxies/`. Standalone, longer, or oversized clips are kept for you to judge in the gallery.
 4. **Live review & staging:** Serves the gallery from `127.0.0.1` only. On Finish, saves your picks to `results.json` (re-runs reuse them for free) and copies the full-resolution Keep originals to the destination folder, after checking it has enough free space.
 

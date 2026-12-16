@@ -1,4 +1,4 @@
-"""Gemini Decision 1 keep-by-default photo deduplication and culling logic."""
+"""Gemini Decision 2 keep-by-default photo deduplication and culling logic."""
 
 from __future__ import annotations
 
@@ -13,8 +13,8 @@ from google import genai
 
 from .exif import PhotoInfo, make_thumbnail
 
-DEFAULT_MODEL = "gemini-decision-1"
-USD_PER_MILLION_INPUT_TOKENS = 0.10  # gemini-decision-1; output tokens are free
+DEFAULT_MODEL = "gemini-decision-2"
+USD_PER_MILLION_INPUT_TOKENS = 0.10  # gemini-decision-2; output tokens are free
 API_ATTEMPTS = 5  # SDK-level retries (incl. first call) on 408/409/429/5xx and network errors
 
 # Borderline photos default to Keep so the user never loses a photo they might want.
@@ -208,7 +208,7 @@ def judge_cluster(
     max_size: int = 1024,
     model: str = DEFAULT_MODEL,
 ) -> tuple[list[dict[str, Any]], int]:
-    """Evaluate a 1..N visual photo cluster in a single Gemini Decision 1 call.
+    """Evaluate a 1..N visual photo cluster in a single Gemini Decision 2 call.
 
     Each photo gets its own independent `choice` question conditioned on the entire
     cluster, so distinct subjects can all be kept while redundant retakes are dropped.

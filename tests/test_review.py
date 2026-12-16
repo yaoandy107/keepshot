@@ -13,7 +13,7 @@ def _payload():
     return {
         "run_id": "x-1",
         "source_dir": "/cards/<i>evil",
-        "model": "gemini-decision-1",
+        "model": "gemini-decision-2",
         "estimated_cost_usd": 0.0,
         "photos": [
             {

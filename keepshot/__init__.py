@@ -1,3 +1,3 @@
-"""keepshot: Keep-by-default JPG deduplication and culling powered by Gemini Decision 1."""
+"""keepshot: Keep-by-default photo and video deduplication powered by Gemini Decision 2."""
 
 __version__ = "0.1.0"
